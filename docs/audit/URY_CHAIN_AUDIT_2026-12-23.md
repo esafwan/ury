@@ -15,7 +15,7 @@ URY covers the front of house well for one branch: captain ordering, KOT routing
 Self-order, kiosk and pay-at-table (P1) are **not production-usable**. The payment terminal is a stub with no callback or reconciliation, and add-ons are shown but not billed.
 
 ## 1b. Finding register
-All 112 findings (plus CLOSE-01 Blocker, CLOSE-02 Medium and CLOSE-03 Low from the final close-under-concurrency probe, Appendix R8; 14 Blockers in total) with final severity and evidence level (29 reproduced at runtime, 4 not reproduced and downgraded, 63 code-confirmed, 11 adjusted, 5 unverifiable, 0 refuted), plus a list of resolved conflicts, are in **Appendix F** right after the ranked table. The register is authoritative where appendix text differs.
+All 112 findings (plus CLOSE-01 Blocker, CLOSE-02 Medium and CLOSE-03 Low from the close-under-concurrency probe, Appendix R8, and KCON-01..06 from the printed-KOT concurrency probe, Appendix R9; 14 Blockers in total). In R9, concurrent edits admit one writer with no lost update (KCON-01 pass), and KOT-1 (KDS hides live lines after a confirmed partial cancel) was reproduced at runtime. with final severity and evidence level (29 reproduced at runtime, 4 not reproduced and downgraded, 63 code-confirmed, 11 adjusted, 5 unverifiable, 0 refuted), plus a list of resolved conflicts, are in **Appendix F** right after the ranked table. The register is authoritative where appendix text differs.
 
 ## 2. Journey coverage matrix
 | Journey | Status | Source of truth | Depends on |
@@ -65,6 +65,7 @@ Severity: **B** = rollout blocker, **H** = high. Type: **D** = confirmed defect,
 | 0f | RT-REFUND (E1) | B | D (runtime-reproduced) | ERPNext return path + `ury/ury/class_overrides/pos_invoice_merge_log.py:86,111` (consolidation) | A POS return made in the open shift submitted cleanly, but at close it got no consolidated credit note, and the consolidated SI still posted +250 to GL. The refund never reaches the ledger. A return after close against the consolidated SI fails with `StockOverReturnError`. No cancel KOT is created. | Fix consolidation (FIN-01), consolidate returns into a credit note, add a URY refund flow with manager approval. |
 | 0g | ORD-RACE-01 (C1) | H | D (runtime-reproduced over HTTP) | `sync_order` new-invoice path (`ury_order.py:1995`) | Two terminals (or a double-tap) ordering on the same empty table at once → two draft invoices + two KOTs for one table. Edits to an existing invoice are safe (TimestampMismatch); double pay is safe. | Row-lock the URY Table / unique open-invoice-per-table constraint. |
 | 0h | RT-CASH (E2) | H | G (runtime-confirmed) | no URY cash-movement flow; POS Closing expected cash | A 40 cash-out JE during the shift did not change the closing's expected cash (stayed 100), so the drawer can't reconcile. | Add cash in/out to the shift, included in expected cash. |
+| 0i | KCON-03 | H | D (runtime-reproduced, two HTTP terminals) | `ury/ury/doctype/ury_order/ury_order.py:2686-2770` (`cancel_order`) | A paid invoice can be cancelled through `cancel_order`: it ends cancelled with its payment row kept and a cancel KOT raised, with no paid-state or manager gate (where the role holds cancel rights). Money was taken but the sale is voided. | Block `cancel_order` on paid invoices; route through a return/refund with manager approval. |
 | 1 | PROD-01 | B | D | `ury/ury/doctype/bulk_production/bulk_production.py:115-123` | Cancel should reverse SLE/GL. Actual: raw `db.set_value(docstatus=2)`, so the stock and value stay posted while the document reads Cancelled. Produce 10 kg gravy, then cancel: 10 kg and its value stay in the ledger, unreconcilable. | Call `frappe.get_doc(...).cancel()`; repair existing data with a patch. |
 | 2a | TEST-02 | B | D (runtime-reproduced) | `ury/ury/api/ury_wastage.py:217-222`; `ury/ury/api/ury_issue_authorization.py:199` | Both still sum `URY Wastage.wasted_qty`, which moved to the child table. On a real DB this raises `OperationalError 1054`, so wastage capture/approval and issue-authorization balances fail. Mocked tests hide it. | Sum the child-table qty; add a DB-backed test. |
 | 2b | TEST-01 | H | D (test-reproduced) | `ury/ury_pos/api.py:1183-1198` (reintroduced in c96d10ff) | Before 05:00 the cutoff becomes `posting_date <= today`. A shift opened last evening, or at 00:30, still in the current business day, is treated as an unclosed old session, which blocks late-night trading. | Use `< business_date` where business_date = today − 1 day before 05:00. |
@@ -1504,6 +1505,58 @@ Submitted POS invoices in the shift: 18 (20 rows total incl. 2 drafts). Included
 
 ## State left on the bench
 Closing POS-CLO-2026-00001 submitted (opening POS-OPE-2026-00003 Closed); invoices AUDP-00024..43 retained for inspection; scheduler enabled on uryaudit.localhost (disposable). No other bench or `/home/ubuntu/ury` touched.
+
+# Appendix R9 — runtime probes
+# 20 Runtime probe K1: printed-KOT void / re-fire under concurrent terminals
+
+Bench `uryaudit`, site `uryaudit.localhost`, web 127.0.0.1:8480 (Host header), URY worktree `ury-wt` (HEAD a3467bf8). Real HTTP sessions (requests), threads released by a barrier.
+Scripts: `<probe-dir>/cprobe3/{lib,setup,x1_setup,k1,k3,k5}.py`. Site was empty: bootstrapped with `run-tests --module ury.ury.tests.test_audit_runtime_probe` (5 of 7 probe tests failed there, which is expected for a probe module; fixtures were created), then committed via `setup.py` + `x1_setup.py`.
+
+Actors: A = audit_a1 (session 1), B = audit_a2 (session 2), same branch/room/POS profile. Both hold URY Captain + URY Cashier, so both are "billing users" (no pure captain was built). Profile: `remove_items=1`, `custom_enable_kot_reprint=1`; fixture grants URY Cashier `cancel` on POS Invoice (x1_setup). Items _AUDIT-A/B/C (100/150/30). KOT print path: no printer rows are configured, so no print job is attempted; `sync_order` still succeeds and creates KOTs; `reprint_kot` returns `Failure: No KOT reprint printers configured` (and logs an error).
+
+## Step 1+2 Fire, print bill, concurrent edit (T1)
+1. A creates AUDP-00010 with A x2, B x1 -> KOT-URY-00009 New Order (A2,B1); table occupied=1.
+2. Bill print via `ury_print.qz_print_update`: `invoice_printed=1`, **table occupied -> 0**, `modified` unchanged (update_modified=False), so the clients' tokens stay valid.
+3. Race, same `last_modified_time` token: A sends [A1] (reduce A, drop B); B sends [A2,B1,C1] (add C).
+   - Run 1: A -> 417 ValidationError ("has been modified after you have opened it"), B -> 200. Final A2,B1,C1; KOT-00010 Order Modified (C1). Winner B.
+   - Runs 2-5 (4 repeats): A -> 200, B -> 417. Final lines [A1]; KOT-00044 New Order (A2,B1) + CNCL Partially cancelled (A cancelled 1 of 2, B 1 of 1). Winner A.
+   - Exactly one winner every time (5/5); the loser's edit is discarded whole (no merge) and gets an error. No silently lost update on this path.
+4. Sequential variants (T5): B adds C with fresh token -> 200. A reduces with the now-stale token -> HTTP 200 `{"status":"Failure"}` plus a msgprint (client must read the body); lines unchanged. **A sends the same edit with no `last_modified_time` -> applied**: lines [A1], CNCL Partially cancelled (A 1/2, B 1/1, **C 1/1**). A's stale payload voided C, which A never saw, and sent the kitchen a cancel for an item B had just fired.
+
+## Step 3 Reprint vs concurrent void (T2 and in-process capture)
+HTTP: `reprint_kot` -> `Failure: No KOT reprint printers configured` while B's void (A2,B1,C1 -> A2,C1) returned 200; final invoice A2,C1; KOT-00011 New Order still lists B1, plus CNCL Partially cancelled (B 1/1).
+Content capture (k3.py): `print_kot` and `_full_ticket_rows` stubbed in-process, void sent over HTTP, reprint started at offsets 0.0-1.5 s:
+| reprint start (s after void sent) | lines printed | final invoice |
+|---|---|---|
+| 0.0, 0.1, 0.2, 0.3, 0.4 | A2,B1,C1 (stale, B printed) | A2,C1 |
+| 0.5, 0.7, 1.5 | A2,C1 | A2,C1 |
+Reprint reads the invoice once at request start and prints every line with qty>0 (the whole invoice, not a KOT delta), with no lock and no cancelled-line marker. It reflects the committed state at read time (void request takes about 0.45 s), so it is snapshot-consistent but the kitchen can get a ticket containing a line that is being voided, with no cancel notice. (A first run looked stale at every offset; that was my own open read snapshot, fixed by a rollback before the reprint.)
+
+## Step 4 cancel_order (A) vs make_invoice (B) (T3-T5, seeded and unseeded)
+- Unpaid draft, cancel alone: `PartialPaymentValidationError` 417, stays Draft (known DEEP-VOID, still reproduced).
+- True concurrency (unseeded x4, seeded `payments.amount=grand_total` x4, staggers -0.05..+0.1 s): cancel -> **500 QueryDeadlockError** every time; make_invoice -> 200; final docstatus 1 Paid, payment 250, original KOT intact (docstatus 1), no CNCL KOT, table free. Rolled back cleanly; no orphan state.
+- Cancel first (seeded; cancel lands >=0.1 s before pay): cancel 200, then make_invoice -> **500 TypeError (float * NoneType)** or 417 TimestampMismatch. Final docstatus 2, KOT docstatus 2 + CNCL Cancelled KOT, table free; no extra payment.
+- **Pay first, then cancel (sequential, and stagger 0.20 s where both returned 200): `cancel_order` -> 200 on an already Submitted/Paid invoice.** Final docstatus 2, `cancel_reason` set, Sales Invoice Payment row (250) still on the cancelled doc, a CNCL "Cancelled" KOT raised for items already prepared/served. Paid-and-cancelled is reachable; there is no state gate, no manager gate and no refund/return step (code: ORD-009).
+- No GL rows exist for POS Invoices before consolidation, so there was no ledger reversal to compare.
+
+## Step 5 KDS (`ury_kot_display.kot_list` as A)
+- AUDP-00010 (step 2): KOT-00009 (A2,B1) and KOT-00010 Order Modified (C1) both shown, QUEUED: matches truth.
+- AUDP-00011 (step 3) before manager confirm: original KOT-00011 (A2,B1,C1) shown with a separate CNCL KOT (B 1/1). The original still shows B as a normal line, so the cancellation lives only on the other ticket.
+- After manager `confirm_cancel_kot` on the CNCL KOT: **both the CNCL KOT and the original KOT-00011 disappear**; the KDS shows nothing for AUDP-00011 although A2 and C1 are live and unserved (QUEUED). Hidden lines = KOT-1 reproduced at runtime. (Administrator got a "not associated with any branch" msgprint, yet the verify applied; count 19 -> 17.)
+
+## Findings
+| ID | Result | Sev | Summary |
+|---|---|---|---|
+| KCON-01 | PASS | n/a | Concurrent edits on one invoice: Frappe timestamp check admits one writer (5/5), the loser gets 417; no silent lost update. Loser's whole edit is dropped. |
+| KCON-02 | DEFECT-REPRODUCED | Medium | `sync_order` makes `last_modified_time` optional; omitting it skips the stale check for billing users and printed invoices, so a stale payload silently voids lines added by another terminal (C cancelled with a CNCL KOT). Whether the shipped client always sends it was not checked (frontend not in this repo). Stale-token path returns HTTP 200 `{"status":"Failure"}`, so clients must read the body. |
+| KCON-03 | DEFECT-REPRODUCED | High | `cancel_order` accepts a Submitted/Paid invoice: ends docstatus 2 with the payment row kept, CNCL KOT raised for prepared food, no refund/return, no state or role gate (ORD-009 at runtime). Reachable both sequentially and by a pay-then-cancel race. Depends on the user holding POS Invoice cancel permission (granted to URY Cashier in the fixture). |
+| KCON-04 | DEFECT-REPRODUCED | Low | cancel vs pay: no corrupt state (pay wins and the cancel rolls back, or cancel wins and later pay fails), but cancel returns a raw 500 QueryDeadlockError (8/8 concurrent) and pay on a cancelled invoice returns a raw 500 TypeError instead of a clear message. No retry or friendly error. |
+| KCON-05 | DEFECT-REPRODUCED | Low | `reprint_kot` prints the full invoice snapshot (all qty>0 lines, served ones too) without a lock or cancelled-line notice; a reprint begun inside a void's ~0.45 s window printed the voided line (5/5 offsets). Without printers it returns a Failure string and logs an error. |
+| KCON-06 | DEFECT-REPRODUCED | Low | After bill print the table is released (occupied=0); items B added afterwards fired a KOT but the table stayed free with a live draft. |
+| KOT-1 | RUNTIME-REPRODUCED (upgrade) | High | Verified partial-cancel hides the whole original KOT; live unserved lines (A2,C1) vanish from KDS. |
+| DEEP-VOID | RE-CONFIRMED | Blocker | Unpaid draft cannot be voided (PartialPayment) when not masked by the race deadlock. |
+
+Cleanup: nothing outside bench `uryaudit`; the leftover drafts/KOTs stay in the disposable site (reset with `cprobe2/reset.py`).
 
 # Appendix T — Test-suite triage and mitigations
 ## 09 Failing-test triage (version-16, reran on uryaudit bench)

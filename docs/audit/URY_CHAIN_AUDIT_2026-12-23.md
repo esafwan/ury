@@ -7,7 +7,7 @@ Date: 2026-12-23 · Branch audited: `version-16` @ a3467bf8 · Method: read-only
 
 ## 1. Executive verdict — NOT chain-ready (conditional single-branch pilot only)
 URY covers the front of house well for one branch: captain ordering, KOT routing, KDS, split bills and a URY-native production-posting engine, with many unit tests. It is **not ready for a multi-branch chain rollout**, for four reasons:
-1. **Ledger integrity breaks in three places.** Bulk Production cancel leaves stock and GL live. The round-off JE posts phantom income on cash change. The consolidated Sales Invoice loses `is_consolidated`.
+1. **Ledger integrity breaks in four places.** Captain-created bills paid by the cashier never reach the shift close or GL (CLOSE-01). Bulk Production cancel leaves stock and GL live. The round-off JE posts phantom income on cash change. The consolidated Sales Invoice loses `is_consolidated`.
 2. **There is no branch isolation or approval layer.** Any manager can read any branch's reports (runtime-proven). Dashboards, realtime channels and table merge/transfer/reprint endpoints are open to any logged-in user. Discounts up to 100% need no approval. There is no audit reason on voids.
 3. **Back office is mostly ERPNext Desk or missing.** There is no refund or cash in/out in the cashier app, no incoming QC, no supplier return UI and no central-kitchen → branch transfer or in-transit flow. Stock movements are shadow records only.
 4. **Core service and back-office flows break at runtime.** Unpaid orders can't be voided without enabling partial payment. Open bills are re-priced when the menu price changes. Wastage capture crashes (DB error 1054). **Multi-cashier close and stock-correction flows have confirmed defects**, including a retry loop that never stops and fractional quantities truncated.
@@ -15,7 +15,7 @@ URY covers the front of house well for one branch: captain ordering, KOT routing
 Self-order, kiosk and pay-at-table (P1) are **not production-usable**. The payment terminal is a stub with no callback or reconciliation, and add-ons are shown but not billed.
 
 ## 1b. Finding register
-All 112 findings with final severity and evidence level (29 reproduced at runtime, 4 not reproduced and downgraded, 63 code-confirmed, 11 adjusted, 5 unverifiable, 0 refuted), plus a list of resolved conflicts, are in **Appendix F** right after the ranked table. The register is authoritative where appendix text differs.
+All 112 findings (plus CLOSE-01 Blocker, CLOSE-02 Medium and CLOSE-03 Low from the final close-under-concurrency probe, Appendix R8; 14 Blockers in total) with final severity and evidence level (29 reproduced at runtime, 4 not reproduced and downgraded, 63 code-confirmed, 11 adjusted, 5 unverifiable, 0 refuted), plus a list of resolved conflicts, are in **Appendix F** right after the ranked table. The register is authoritative where appendix text differs.
 
 ## 2. Journey coverage matrix
 | Journey | Status | Source of truth | Depends on |
@@ -56,6 +56,7 @@ Severity: **B** = rollout blocker, **H** = high. Type: **D** = confirmed defect,
 
 | # | ID | Sev | Type | Evidence | Expected vs actual · example | Fix |
 |---|---|---|---|---|---|---|
+| 00 | CLOSE-01 | B | D (runtime-reproduced, shift close under concurrency) | `ury/ury/hooks/ury_pos_closing_entry.py:127-150` (selects `owner == closing user`, mirroring ERPNext's submit check) | Dine-in invoices created by a captain and paid by the cashier are never picked up by the cashier's POS Closing. In a 20-invoice shift, 6 paid invoices (750.00; about 300 cash and 360 card physically collected) never reached closing, consolidation or GL. The 12 cashier-owned invoices reconciled exactly (SI 707.50 → 708, GL 1416 = 1416). | Select by POS Opening Entry / profile, not owner (set `owner`/`custom_cashier` to the shift cashier at payment, or override the core owner check). Until then, the cashier must create every bill. |
 | 0a | DEEP-01 | B | D (runtime-reproduced) | `ury/ury/report_api/utils.py:4-18` (`require_manager`, role-only) + all 27 `report_api/*` endpoints | A URY Manager assigned only to Branch A called `get_today_sales` / `get_daywise_sales` / `get_daywise_invoices` for Branch B and received B's 200.00 sale. | Resolve the permitted branches per user and reject others; key caches per scope. |
 | 0b | DEEP-VOID (Q2/D3) | B | D (runtime-reproduced) | `ury/ury/doctype/ury_order/ury_order.py:2762-2766` | Voiding an unpaid draft (printed or not) submits it first, and ERPNext v16 raises `PartialPaymentValidationError`. The order can't be voided, so the table and draft stay open and the close is blocked. It works only if the POS Profile has `allow_partial_payment=1`, which also loosens payment control. | Cancel drafts with `delete`/void status (or `flags.ignore_validate` on payment) without enabling partial payment globally. |
 | 0c | DEEP-PRICE (D4) | H | D (runtime-reproduced) | `sync_order` re-pricing (`ury_order.py` ~2280-2352) | Item A was fired at 100, then the Item Price changed to 120. Adding item B re-rated A to 120 on the open bill. Price changes mid-shift silently overcharge open tables. | Freeze the line rate at first fire; re-price only new lines. |
@@ -1443,6 +1444,66 @@ Both reports use `datetime.today()` and `CURDATE()` (server tz, UTC), never the 
 | 06:00 / 12:00 | | 12-22 (200) | 12-22 |
 Result: the report's day rolls over at 05:30 IST (00:00 UTC), not at midnight IST nor at the 5am business-day cutoff. From 00:00 to 05:30 IST it is one day behind calendar. At 01:00 IST, a 5am-cutoff business day view (current business day 12-22, so "yesterday" 12-21) matches by coincidence only; between 05:00 and 05:30 IST it is wrong (business day already 12-23, yesterday should be 12-22, report still shows 12-21). The cutoff is not read from tz or any 5am constant; only URY Report Settings.hours shifts the window, anchored to the same UTC-derived date. Any site whose server tz differs from its business tz is affected; Python (OS tz) and SQL (DB tz) can also disagree.
 Finding ID: DEEP-04 (reproduced), DEEP-05 (reproduced).
+
+# Appendix R8 — runtime probes
+# 19 Runtime probe X1: shift close under concurrency, full cycle to GL
+
+Bench `uryaudit` only (site uryaudit.localhost, web 127.0.0.1:8480). Scripts and logs: `<probe-dir>/cprobe2/` (x1_setup.py, x1_run.py, x1_close2.py, x1_close3.py, x1_post.py, x1_rec.py, reset.py). Real HTTP sessions (login + CSRF) for audit_a1 (cashier, opened the shift) and audit_a2 (captain); python only for fixtures and read-back. Site had been emptied, so `run-tests` for test_audit_runtime_probe was run once to re-bootstrap `_Test Company`, then `setup.py` (Branch, profile, users) and `x1_setup.py`.
+
+## Fixtures (committed)
+Branch `_Audit Probe Branch`; POS Profile `_Audit Probe POS Profile` with Cash + Card (Card MoP mapped to `HDFC - _TC`); Customer `_Audit Probe Customer`; items _AUDIT-A=100, B=50, C=30; tables T1..T5; opening entry POS-OPE-2026-00003 by A1 (Cash 1000, Card 0), started 09:23:24. POS Settings invoice_type = POS Invoice. URY Cashier given POS Closing/Opening Entry and POS Invoice perms (no delete). KOT reprint enabled on the profile; no URY Printer Settings rows exist.
+
+## Closing call the React app makes (read from `pos/src`)
+`POSClosingDialog.tsx` + `lib/pos-closing-api.ts`: (1) GET `erpnext...pos_closing_entry.get_invoices(start,end,profile,user)` to render expected amounts; (2) `db.createDoc('POS Closing Entry', {profile, opening entry, user, period_start/end, payment_reconciliation, totals})` (no `pos_invoices`; the URY `validate` hook `populate_pos_transactions` fills them, by `owner == user`); (3) `db.updateDoc(name,{docstatus:1})`. I replayed exactly this over HTTP (POST /api/resource, PUT docstatus=1). Reuse of the same draft on retry is by design in the dialog (`pendingCloseDoc`, cleared only when the dialog is dismissed).
+
+## Steps and observations
+1. Pre-close invoices (all via sync_order / make_invoice over HTTP, JSON bodies like the React client, `table:null` for takeaway):
+
+| Label | Invoice | Created by | Paid by | Grand | Payment | Result |
+|---|---|---|---|---|---|---|
+| I1 takeaway exact cash | AUDP-00024 | A1 | A1 | 200 | Cash 200 | Submitted |
+| I2 dine-in T1 with change | AUDP-00025 | A2 | A1 | 200 | Cash 250 (change 50) | Submitted, status Paid |
+| I3 dine-in T2 Cash+Card | AUDP-00026 | A2 | A1 | 230 | Cash 100 + Card 130 | Submitted |
+| I4 void attempt (takeaway B) | AUDP-00027 | A1 | n/a | 50 | `cancel_order` | 417 PartialPaymentValidationError, stays Draft (DEEP-VOID) |
+| I5 dine-in T3: fire A x2 + B, void B, add C, reprint | AUDP-00028 | A2 | A1 | 230 | Card 230 | Submitted; KOTs KOT-URY-00028 (New Order A2,B1), CNCL-KOT-URY-00003 (Partially cancelled B 1 of 1), KOT-URY-00029 (Order Modified C1); `reprint_kot` returned "Failure: No KOT reprint printers configured" (no printer rows, no new KOT) |
+| I6 takeaway, 12.5% discount | AUDP-00029 | A1 | A1 | 87.5 (rounded 88, adj +0.5) | Cash 88 | Submitted |
+| I7 takeaway | AUDP-00030 | A1 | A1 | 150 | Cash 150 | Submitted |
+| I8..I11 takeaway C | AUDP-00031..34 | A1 | A1 | 30 each | Card 30 | Submitted |
+| open dine-in draft T4 (never paid) | AUDP-00035 | A2 | n/a | 100 | none | Draft |
+
+Pre-close: 10 submitted, 1 draft void-failed, 1 open draft.
+
+2. Close with concurrency. get_invoices at dialog time for A1: 7 invoices, grand 557.5, payments Cash 438 / Card 120. POST created POS-CLO-2026-00001 (draft) with 7 `pos_invoices` rows; expected Cash 1438, Card 120. During the draft-to-submit gap two threads paid new takeaway invoices (A2 "captain": AUDP-00036/38/40, A1: AUDP-00037/39/41, all 200 Submitted). PUT docstatus=1 then returned 417 "Invoices AUDP-00037 of this POS session are not in this POS Closing Entry. Create the POS Closing Entry again" (ERPNext v16 `validate_session_invoices_are_included`). Close blocked, nothing orphaned by the close itself.
+3. Retry of the same stale draft (what the React dialog does) failed again; a third attempt after one more sale (AUDP-00042) named AUDP-00042 as missing. A1 could not delete the stale draft (403, my fixture perms; Administrator removed drafts). On a busy floor the close can keep losing the race until the draft is discarded and recreated.
+4. Recreated in a quiet window: get_invoices returned 12 invoices (grand 707.5; Cash 588, Card 120). First submit attempt (12 rows >= 10 triggers the enqueue path) failed with "Scheduler is inactive. Cannot enqueue job." because this bench's scheduler was off; enabled with `bench --site uryaudit.localhost enable-scheduler`, re-created POS-CLO-2026-00001 and submitted: 200, status Submitted within 2 s (worker ran the merge job).
+5. After close: `sync_order` by A1 -> 417 "POS is closed. Please open a POS entry before taking orders."; `make_invoice` on the open draft AUDP-00035 -> 417 "No open POS Opening Entry found". Both PASS (nothing can be paid into a closed shift).
+
+## Reconciliation (worked numbers)
+Submitted POS invoices in the shift: 18 (20 rows total incl. 2 drafts). Included in the closing: 12 (all owned by A1) = grand 707.5. NOT in the closing and never consolidated: 6 (grand 750.0): AUDP-00025 (200), 00026 (230), 00028 (230) created by captain A2 and paid by cashier A1; AUDP-00036/38/40 (30 each) created and paid by A2.
+
+| Check | Expected | Observed | Verdict |
+|---|---|---|---|
+| Consolidated SI total vs sum of included POS invoices | 707.5 | ACC-SINV-2026-00002 grand 707.5, rounded 708.0, rounding adj 0.5, 12 items, qty 15 | PASS |
+| Merge logs | 1 (one customer) | 1 (gklv4r850e, submitted, linked to POS-CLO-2026-00001) | PASS |
+| Payments per mode vs closing expected | Cash 1000+588, Card 120 | SI payments Cash 588 / Card 120 (total 708); closing recon Cash 1588 / Card 120, difference 0 | PASS |
+| GL debit = credit for the SI | equal | Dr 1416.00 = Cr 1416.00 (Sales 707.5 Cr; Round Off 0.5 Cr; Cash 588 Dr; HDFC 120 Dr; Debtors 708 Dr / 708 Cr) ; Debtors nets to 0 | PASS |
+| Round-off posting | one | In the SI GL (0.5 Cr to Round Off); no separate JE (the only JE ACC-JV-2026-00001 is the old 20.00 write-off from earlier tests). FIN-03 double-post cannot trigger while `is_consolidated`=0 | NOTE |
+| `is_consolidated` on consolidated SI | 1 | 0 on ACC-SINV-2026-00002 (and 0 on every SI) | DEFECT-REPRODUCED (FIN-01) |
+| POS invoice link-back | `consolidated_invoice` set, status Consolidated | set on the 12 included, status "Consolidated" | PASS |
+| Invoices paid while closing | included or clearly blocked | blocked by v16 guard (step 2); none silently dropped by this race | PASS (see CLOSE-02 for retry UX) |
+| Cash drawer vs closing | closing expected = cash taken by cashier | Cash actually taken by A1 for orphans: 200 net (250 - 50 change) + 100 = 300; Card 130 + 230 = 360; A2's own sales Cash 90. Closing expected Cash 1588 / Card 120 omits them: physical cash exceeds expected by 300 (390 with A2), card by 360 | DEFECT-REPRODUCED (CLOSE-01) |
+| Orphan revenue in GL | all sales in GL | GL Sales credit 707.5 for the shift; 750.0 of paid invoices (6) have no GL, no stock deduction, stay `Paid` forever | DEFECT-REPRODUCED (CLOSE-01) |
+| Open drafts at close | warned or blocked | AUDP-00035 (T4) and AUDP-00027 stay Draft; T4 remains `occupied=1`; the draft can no longer be paid (no open opening entry) | FIN-09 reproduced |
+
+## Findings
+- CLOSE-01 (Blocker, DEFECT-REPRODUCED): the closing and the URY `populate_pos_transactions` hook select POS Invoices by `owner == closing user`. In the normal URY flow the captain creates the dine-in order (owner = captain) and the cashier takes payment, and `make_invoice` leaves `owner` unchanged (`ury_order.py:2903` commented out). Those invoices are excluded from the closing, from consolidation and from the GL, and cannot be picked up by any later close (captains never hold an opening entry). Observed: all 3 dine-in invoices (AUDP-00025/26/28, 660.0) plus 90.0 of captain takeaways = 750.0 missing; expected cash/card in the closing is short of what the drawer and card terminal hold. Fix direction: attribute by `POS Invoice.cashier`/paying user (or set owner to the payer in `make_invoice`) and align the validation with ERPNext's owner check.
+- CLOSE-02 (Medium, DEFECT-REPRODUCED, UX/availability): `POS Closing Entry` fixes its invoice list at draft time, v16 `before_submit` then rejects any invoice paid in the gap. The React dialog retries the same draft (`pendingCloseDoc`), which can never succeed; recovery needs the draft deleted (cashier role had no delete here) and a re-create, and under continuous sales the race repeats. Suggest refreshing `pos_invoices` on retry/submit or discarding the draft on that error.
+- CLOSE-03 (Low, ENV/NOTE): closing with >= 10 invoices needs an active scheduler; with it off the submit throws "Scheduler is inactive" (draft stays). Operational prerequisite, not a code defect.
+- Re-confirmed existing findings: FIN-01 (`is_consolidated` = 0), DEEP-VOID (void of unpaid draft: PartialPaymentValidationError), FIN-09 (open drafts survive the close; T4 stuck occupied), PAY-ERR-01 variant (takeaway invoice created with form-encoded table "" then paid with JSON `table:null` -> 500 TypeError `int * NoneType` in `set_paid_amount`; with consistent null/null it paid fine).
+- PASS: post-close ordering and payment are rejected; single consolidated SI equals the sum of included POS invoices; GL balanced; per-mode payments agree with closing expected.
+
+## State left on the bench
+Closing POS-CLO-2026-00001 submitted (opening POS-OPE-2026-00003 Closed); invoices AUDP-00024..43 retained for inspection; scheduler enabled on uryaudit.localhost (disposable). No other bench or `/home/ubuntu/ury` touched.
 
 # Appendix T — Test-suite triage and mitigations
 ## 09 Failing-test triage (version-16, reran on uryaudit bench)

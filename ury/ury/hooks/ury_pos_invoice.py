@@ -439,6 +439,11 @@ def validate_invoice_print(doc, method):
             "Printing the invoice is mandatory before submitting. Please print the invoice."
         )
 
+    if frappe.db.get_value("POS Invoice", doc.name, "custom_bill_changed_after_print") == 1:
+        frappe.throw(
+            "The bill changed after it was printed. Please print the invoice again."
+        )
+
 
 def table_status_delete(doc, method):
     if doc.restaurant_table:
@@ -607,12 +612,15 @@ def sync_merged_invoice(doc):
         return
 
     frappe.flags.in_bill_merge_sync = True
+    # True while submitting this bill still has to submit its partner.
+    settles_partner = doc.docstatus == 1
 
     try:
         if not frappe.db.exists("POS Invoice", linked_invoice):
             return
 
         target = frappe.get_doc("POS Invoice", linked_invoice)
+        settles_partner = settles_partner and target.docstatus == 0
 
         # sync invoice printed
         target.invoice_printed = doc.invoice_printed
@@ -621,16 +629,17 @@ def sync_merged_invoice(doc):
         if doc.paid_amount > 0 and not getattr(doc.flags, "ignore_payment_sync", False):
 
             target.set("payments", [])
+            total = target.rounded_total or target.grand_total
 
             for p in doc.payments:
                 target.append("payments", {
                     "mode_of_payment": p.mode_of_payment,
-                    "amount": target.rounded_total,
-                    "base_amount": target.rounded_total,
+                    "amount": total,
+                    "base_amount": total,
                     "account": getattr(p, "account", None)
                 })
 
-            target.paid_amount = target.rounded_total
+            target.paid_amount = total
 
         # sync submit/payment status
         if doc.docstatus == 1 and target.docstatus == 0:
@@ -655,11 +664,15 @@ def sync_merged_invoice(doc):
         )
 
     except Exception:
+        # A merged settlement is all or nothing: let the request roll back both bills.
+        if settles_partner:
+            raise
+
         frappe.log_error(
             frappe.get_traceback(),
             "Merged Invoice Sync Failed"
         )
-        # Don't re-raise: this is an on_update/on_submit hook, and other
+        # Don't re-raise outside settlement: this is an on_update/on_submit hook, and other
         # linked-record sync hooks in this module (e.g.
         # release_merged_tables) deliberately swallow failures so a
         # secondary sync problem can't block the primary POS Invoice's own

@@ -1,5 +1,5 @@
 import { StateCreator } from 'zustand';
-import { OrderType } from '../../data/order-types';
+import { OrderStatusType, OrderType } from '../../data/order-types';
 import { call } from '@ury/core';
 import { getPOSInvoices, getPOSInvoiceItems, getSplitGroup, mapSplitGroupInvoiceToPOSInvoice, POSInvoiceItem, POSInvoiceTax } from '../../lib/invoice-api';
 import { searchPosInvoice } from '../../lib/invoice-api';
@@ -31,6 +31,9 @@ export interface POSInvoice {
   custom_merged_total?: number | null;
   additional_discount_percentage?: number;
   discount_amount?: number;
+  custom_delivery_rider?: string | null;
+  age_minutes?: number;
+  items_preview?: Array<{ item_name: string; qty: number }>;
 }
 
 export interface OrdersState {
@@ -42,7 +45,11 @@ export interface OrdersState {
     hasNextPage: boolean;
     itemsPerPage: number;
   };
-  selectedStatus: 'Draft' | 'Unbilled' | 'Recently Paid' | 'Paid' | 'Consolidated' | 'Return';
+  selectedStatus: OrderStatusType;
+  /** Outstanding bills of one delivery rider; null shows all. */
+  riderFilter: string | null;
+  /** False until a tab is picked, so the role's default tab can still apply. */
+  statusChosen: boolean;
   selectedOrder: POSInvoice | null;
   selectedOrderItems: POSInvoiceItem[];
   selectedOrderTaxes: POSInvoiceTax[];
@@ -56,7 +63,8 @@ export interface OrdersActions {
   updateOrderStatus: (orderId: string, status: POSInvoice['status']) => Promise<void>;
   goToNextPage: () => Promise<void>;
   goToPreviousPage: () => Promise<void>;
-  setSelectedStatus: (status: POSInvoice['status']) => Promise<void>;
+  setSelectedStatus: (status: OrderStatusType) => Promise<void>;
+  setRiderFilter: (rider: string | null) => Promise<void>;
   selectOrder: (order: POSInvoice) => Promise<void>;
   clearSelectedOrder: () => void;
   setOrderSearchQuery: (query: string) => void;
@@ -65,6 +73,8 @@ export interface OrdersActions {
 export type OrdersSlice = OrdersState & OrdersActions;
 
 const ITEMS_PER_PAGE = 10;
+// A slow answer for the previous tab or search must not replace the current list.
+let latestFetch = 0;
 
 export const createOrdersSlice: StateCreator<
   OrdersSlice,
@@ -82,6 +92,8 @@ export const createOrdersSlice: StateCreator<
     itemsPerPage: ITEMS_PER_PAGE,
   },
   selectedStatus: 'Draft',
+  riderFilter: null,
+  statusChosen: false,
   selectedOrder: null,
   selectedOrderItems: [],
   selectedOrderTaxes: [],
@@ -91,9 +103,10 @@ export const createOrdersSlice: StateCreator<
 
   // Actions
   fetchOrders: async (page = 1) => {
+    const request = ++latestFetch;
     try {
       set({ orderLoading: true, error: null });
-      const { orderSearchQuery, selectedStatus } = get();
+      const { orderSearchQuery, selectedStatus, riderFilter } = get();
       
       // Get POS profile to access paid_limit
       const posProfile = sessionStorage.getItem('posProfile');
@@ -103,6 +116,7 @@ export const createOrdersSlice: StateCreator<
       if (orderSearchQuery && orderSearchQuery.trim()) {
         // Use search API
         const res = await searchPosInvoice(orderSearchQuery, selectedStatus);
+        if (request !== latestFetch) return;
         set({
           orders: res.data || [],
           pagination: {
@@ -121,8 +135,10 @@ export const createOrdersSlice: StateCreator<
         status,
         limit: ITEMS_PER_PAGE,
         limit_start: limitStart,
-        paid_limit: paidLimit
+        paid_limit: paidLimit,
+        ...(status === 'Outstanding' && riderFilter ? { rider: riderFilter } : {})
       });
+      if (request !== latestFetch) return;
       set({ 
         orders: invoices,
         pagination: {
@@ -133,6 +149,7 @@ export const createOrdersSlice: StateCreator<
         orderLoading: false 
       });
     } catch (error) {
+      if (request !== latestFetch) return;
       set({ 
         error: error instanceof Error ? error.message : 'Failed to fetch orders',
         orderLoading: false 
@@ -154,8 +171,13 @@ export const createOrdersSlice: StateCreator<
     }
   },
 
+  setRiderFilter: async (rider) => {
+    set({ riderFilter: rider });
+    await get().fetchOrders(1);
+  },
+
   setSelectedStatus: async (status) => {
-    set({ selectedStatus: status });
+    set({ selectedStatus: status, statusChosen: true, riderFilter: null });
     // Clear selected order when status changes
     get().clearSelectedOrder();
     await get().fetchOrders(1); // Reset to first page when status changes

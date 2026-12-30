@@ -5,6 +5,7 @@ from datetime import date, datetime, timedelta
 from frappe.utils import validate_phone_number
 
 from ury.ury_pos.default_customer import get_default_customer_config
+from ury.ury.api.course_hours import get_closed_courses, get_closed_items
 from ury.ury.utils.branch_settings import get_branch_menu
 
 
@@ -48,6 +49,10 @@ def resolve_restaurant_menu(branch, room=None, order_type=None, cashier=False):
         fields=["item", "item_name", "rate", "special_dish", "disabled", "course"],
         order_by="item_name asc"
     )
+
+    closed_courses = get_closed_courses(item.course for item in menu_items)
+    if closed_courses:
+        menu_items = [item for item in menu_items if item.course not in closed_courses]
 
     menu_items_with_image = [
         {
@@ -317,6 +322,7 @@ def get_split_group(invoice):
         "custom_split_from",
         "custom_split_group",
         "invoice_printed",
+        "custom_bill_changed_after_print",
         "restaurant_table",
         "custom_merged_tables",
         "rounded_total",
@@ -493,21 +499,46 @@ def getInvoiceForCashier(status, cashier, limit, limit_start):
 
 
 @frappe.whitelist()
-def getPosInvoice(status, limit, limit_start):
+def getPosInvoice(status, limit, limit_start, newest_first=0, rider=None):
     branch = getBranch()
     updatedlist = []
     limit = int(limit)+1
     limit_start = int(limit_start)
-    if status == "Draft":
+    if status == "Outstanding":
+        # One of two fixed strings: nothing from the request reaches the SQL.
+        order_by = "ORDER BY creation DESC" if int(newest_first or 0) else "ORDER BY creation ASC"
+        invoices = frappe.db.sql(
+            """
+            SELECT
+                name, creation, invoice_printed, custom_bill_changed_after_print, custom_printing_time, grand_total, restaurant_table,
+                custom_merged_tables, cashier, waiter, net_total, posting_time,
+                total_taxes_and_charges, customer, status, mobile_number,
+                posting_date, rounded_total, order_type,
+                custom_split_group, custom_split_from,
+                custom_merged_pos_invoice, custom_merged_total, custom_delivery_rider,
+                additional_discount_percentage, discount_amount
+            FROM `tabPOS Invoice`
+            WHERE branch = %s AND status = %s
+            """
+            + ("AND custom_delivery_rider = %s " if rider else "")
+            + order_by
+            + """
+            LIMIT %s OFFSET %s
+            """,
+            (branch, "Draft", *([rider] if rider else []), limit, limit_start),
+            as_dict=True,
+        )
+        updatedlist.extend(invoices)
+    elif status == "Draft":
         invoices = frappe.db.sql(
             """
             SELECT 
-                name, invoice_printed, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
+                name, invoice_printed, custom_bill_changed_after_print, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
                 cashier, waiter, net_total, posting_time, 
                 total_taxes_and_charges, customer, status, mobile_number, 
                 posting_date, rounded_total, order_type,
                 custom_split_group, custom_split_from,
-                custom_merged_pos_invoice, custom_merged_total,
+                custom_merged_pos_invoice, custom_merged_total, custom_delivery_rider,
                 additional_discount_percentage, discount_amount
             FROM `tabPOS Invoice` 
             WHERE branch = %s AND status = %s 
@@ -525,12 +556,12 @@ def getPosInvoice(status, limit, limit_start):
         invoices = frappe.db.sql(
             """
             SELECT 
-                name, invoice_printed, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
+                name, invoice_printed, custom_bill_changed_after_print, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
                 cashier, waiter, net_total, posting_time, 
                 total_taxes_and_charges, customer, status, mobile_number, 
                 posting_date, rounded_total, order_type,
                 custom_split_group, custom_split_from,
-                custom_merged_pos_invoice, custom_merged_total,
+                custom_merged_pos_invoice, custom_merged_total, custom_delivery_rider,
                 additional_discount_percentage, discount_amount
             FROM `tabPOS Invoice` 
             WHERE branch = %s AND status = %s 
@@ -547,12 +578,12 @@ def getPosInvoice(status, limit, limit_start):
         invoices = frappe.db.sql(
             """
             SELECT 
-                name, invoice_printed, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
+                name, invoice_printed, custom_bill_changed_after_print, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
                 cashier, waiter, net_total, posting_time, 
                 total_taxes_and_charges, customer, status, mobile_number,
                 posting_date, rounded_total, order_type, additional_discount_percentage,
                 discount_amount, custom_split_group, custom_split_from,
-                custom_merged_pos_invoice, custom_merged_total
+                custom_merged_pos_invoice, custom_merged_total, custom_delivery_rider
             FROM `tabPOS Invoice` 
             WHERE branch = %s AND status = %s 
             ORDER BY modified desc
@@ -567,12 +598,12 @@ def getPosInvoice(status, limit, limit_start):
         invoices = frappe.db.sql(
             """
             SELECT 
-                name, invoice_printed, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
+                name, invoice_printed, custom_bill_changed_after_print, custom_printing_time, grand_total, restaurant_table, custom_merged_tables,
                 cashier, waiter, net_total, posting_time, 
                 total_taxes_and_charges, customer, status, mobile_number,
                 posting_date, rounded_total, order_type, additional_discount_percentage,
                 discount_amount, custom_split_group, custom_split_from,
-                custom_merged_pos_invoice, custom_merged_total
+                custom_merged_pos_invoice, custom_merged_total, custom_delivery_rider
             FROM `tabPOS Invoice` 
             WHERE branch = %s AND status = %s 
             ORDER BY modified desc
@@ -585,7 +616,29 @@ def getPosInvoice(status, limit, limit_start):
         updatedlist.extend(invoices)
     next = _trim_to_requested_limit(updatedlist, limit, status)
     updatedlist = _enrich_split_group_meta(updatedlist)
+    if status == "Outstanding":
+        _enrich_outstanding_invoices(updatedlist)
     return  { "data":updatedlist,"next":next}
+
+
+def _enrich_outstanding_invoices(invoices):
+    """Add age and an item preview, reading the items of all rows in one query."""
+    if not invoices:
+        return
+    now = frappe.utils.now_datetime()
+    previews = {inv["name"]: [] for inv in invoices}
+    items = frappe.get_all(
+        "POS Invoice Item",
+        filters={"parent": ["in", list(previews)]},
+        fields=["parent", "item_name", "qty"],
+        order_by="idx asc",
+    )
+    for item in items:
+        previews[item["parent"]].append({"item_name": item["item_name"], "qty": item["qty"]})
+    for inv in invoices:
+        age = now - frappe.utils.get_datetime(inv["creation"])
+        inv["age_minutes"] = max(0, int(age.total_seconds() // 60))
+        inv["items_preview"] = previews[inv["name"]]
 
 
 @frappe.whitelist()
@@ -593,7 +646,7 @@ def searchPosInvoice(query,status):
     if not query:
         return {"data": [], "next": False}
     query = query.lower()
-    filters = {"status": "Paid" if status == "Recently Paid" else status}
+    filters = {"status": {"Recently Paid": "Paid", "Outstanding": "Draft"}.get(status, status)}
     
     try:
         branch = getBranch()
@@ -621,7 +674,7 @@ def searchPosInvoice(query,status):
             ["customer", "like", f"%{query}%"],
             ["mobile_number", "like", f"%{query}%"],
         ],
-        fields=[
+        fields=(["creation"] if status == "Outstanding" else []) + [
             "name",
             "customer",
             "grand_total",
@@ -635,6 +688,7 @@ def searchPosInvoice(query,status):
             "net_total",
             "mobile_number",
             "invoice_printed",
+            "custom_bill_changed_after_print",
             "custom_printing_time",
             "cashier",
             "waiter",
@@ -644,11 +698,15 @@ def searchPosInvoice(query,status):
             "custom_merged_pos_invoice",
             "custom_merged_total",
             "additional_discount_percentage",
-            "discount_amount"
+            "discount_amount",
+            "custom_delivery_rider"
         ],
-        limit_page_length=10 
+        limit_page_length=10,
+        **({"order_by": "creation asc"} if status == "Outstanding" else {}),
     )
     pos_invoices = _enrich_split_group_meta(pos_invoices)
+    if status == "Outstanding":
+        _enrich_outstanding_invoices(pos_invoices)
     
     return {"data": pos_invoices, "next": len(pos_invoices) == 10}
     
@@ -717,6 +775,33 @@ def getCashier(room):
     return cashier       
     
 
+def _pos_mode_config(profile):
+    allow_change = profile.get("custom_allow_pos_mode_change")
+    return {
+        "custom_pos_mode": profile.get("custom_pos_mode") or "Standard",
+        "custom_allow_pos_mode_change": 1 if allow_change is None else allow_change,
+        "custom_pos_tile_layout": profile.get("custom_pos_tile_layout"),
+        "custom_enable_cash_drawer": profile.get("custom_enable_cash_drawer") or 0,
+    }
+
+
+def _open_shift_profile(branch):
+    """POS Profile of the session user's open shift in this branch, if any.
+
+    A branch can have several profiles; the shift decides which one is in use.
+    """
+    profiles = frappe.get_all(
+        "POS Opening Entry",
+        filters={"user": frappe.session.user, "status": "Open", "docstatus": 1},
+        order_by="period_start_date desc",
+        pluck="pos_profile",
+    )
+    for profile in profiles:
+        if frappe.db.get_value("POS Profile", profile, "branch") == branch:
+            return profile
+    return None
+
+
 @frappe.whitelist()
 def getPosProfile():
     branchName = getBranch()
@@ -726,7 +811,7 @@ def getPosProfile():
     printer = None
     cashier = None
     owner = None
-    posProfile = frappe.db.exists("POS Profile", {"branch": branchName})
+    posProfile = _open_shift_profile(branchName) or frappe.db.exists("POS Profile", {"branch": branchName})
     pos_profiles = frappe.get_doc("POS Profile", posProfile)
     global_defaults = frappe.get_single('Global Defaults')
     disable_rounded_total = global_defaults.disable_rounded_total
@@ -833,6 +918,7 @@ def getPosProfile():
         "custom_disable_print_status_tracking":disable_print_status_tracking,
         "custom_disable_cart_kot_status":disable_cart_kot_status,
         "show_image": pos_profiles.get("show_image") or 0,
+        **_pos_mode_config(pos_profiles),
         **get_default_customer_config(pos_profiles),
     }
 
@@ -971,15 +1057,17 @@ def getAggregatorItem(aggregator):
         fields=["item_code", "item_name", "price_list_rate"],
         filters={"selling": 1, "price_list": priceList},
     )
+    closed = get_closed_items(branchName, [item.item_code for item in aggregatorItem])
     aggregatorItemList = [
         {
             "item": item.item_code,
             "item_name": item.item_name,
             "rate": item.price_list_rate,
-            "item_image": frappe.db.get_value("Item", item.item, "image"),
+            "item_image": frappe.db.get_value("Item", item.item_code, "image"),
         }
         for item in aggregatorItem
-        if not frappe.db.get_value("Item", item.item_code, "disabled")
+        if item.item_code not in closed
+        and not frappe.db.get_value("Item", item.item_code, "disabled")
     ]
     return aggregatorItemList
 
@@ -1182,21 +1270,19 @@ def validate_pos_close(pos_profile):
     enable_unclosed_pos_check = frappe.db.get_value("POS Profile",pos_profile,"custom_daily_pos_close")
     
     if enable_unclosed_pos_check:
+        # The business day runs from 05:00, so before 05:00 it is still yesterday's
+        # and a shift opened last evening (or after midnight) is the current one.
         current_datetime = frappe.utils.now_datetime()
-        start_of_day = current_datetime.replace(hour=5, minute=0, second=0, microsecond=0)
-        
-        if current_datetime > start_of_day:
-            previous_day = start_of_day - timedelta(days=1)
-            
-        else:
-            previous_day = start_of_day
-    
+        business_day = current_datetime.date()
+        if current_datetime.hour < 5:
+            business_day -= timedelta(days=1)
+
         # A session left open for 2+ days (missed close, not just yesterday's)
-        # must still be caught, not just one opened exactly on `previous_day`.
+        # must still be caught, not just one opened the day before.
         unclosed_pos_opening = frappe.db.exists(
             "POS Opening Entry",
             {
-                "posting_date": ["<=", previous_day.date()],
+                "posting_date": ["<", business_day],
                 "status": "Open",
                 "pos_profile": pos_profile,
                 "docstatus": 1
@@ -2039,7 +2125,7 @@ def merge_bills(primary_invoice, secondary_invoice):
                     },
                 )
 
-            doc.custom_merged_total = source_invoice.rounded_total
+            doc.custom_merged_total = source_invoice.rounded_total or source_invoice.grand_total
 
             doc.flags.ignore_version = True
 

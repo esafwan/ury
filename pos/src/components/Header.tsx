@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { t, tUser } from '../i18n';
-import { useLocation } from 'react-router-dom';
+import { useLocation, useNavigate } from 'react-router-dom';
 import {
   Command,
   User,
@@ -18,6 +18,8 @@ import type { RootState } from '../store/root-store';
 import { logout, withReturnContext, DESK_RETURN_STORAGE_KEY, isPrintStatusDisabled } from '@ury/core';
 import { showToast } from '@ury/ui';
 import { PrinterStatusButton } from './PrinterWatch';
+import { POS_MODES, type PosModeId } from '../register/modes';
+import { useRegisterMode } from '../register/mode-store';
 
 const Header = () => {
   const [showUserMenu, setShowUserMenu] = useState(false);
@@ -25,10 +27,15 @@ const Header = () => {
   const user = useRootStore((state: RootState) => state.user);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const location = useLocation();
+  const navigate = useNavigate();
+  const { mode, canChange, setMode } = useRegisterMode();
   const { searchQuery, setSearchQuery, setShowVoluntaryClosing, posProfile } = usePOSStore();
   const printStatusDisabled = isPrintStatusDisabled(posProfile);
   const { orderSearchQuery, setOrderSearchQuery } = useRootStore();
   const [orderSearchInput, setOrderSearchInput] = useState(orderSearchQuery);
+
+  // These modes have their own menu search, so the header's would be a second one.
+  const modeHasSearch = location.pathname === '/register' && (mode === 'Tiles' || mode === 'Keyboard' || mode === 'Floor');
 
   // Determine placeholder and handlers based on route
   let searchPlaceholder = t('header.search_placeholder_default');
@@ -82,7 +89,11 @@ const Header = () => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        searchInputRef.current?.focus();
+        // Without a header search, the mode's own field takes the shortcut.
+        (searchInputRef.current ?? document.querySelector<HTMLInputElement>(
+          '[data-testid="mode-tiles"] input[type="search"], [data-testid="mode-floor"] input[type="search"], '
+          + '[data-testid="mode-keyboard"] [role="combobox"]'
+        ))?.focus();
       }
     };
     document.addEventListener('keydown', handleKeyDown);
@@ -97,7 +108,7 @@ const Header = () => {
     try {
       await logout();
       window.location.href = '/login?redirect-to=%2Fpos';
-    } catch (error) {
+    } catch {
       showToast.error(t('errors.failed_logout'));
     }
   };
@@ -109,6 +120,12 @@ const Header = () => {
     sessionStorage.clear();
     // Reload the page
     window.location.reload();
+  };
+
+  const handleModeChange = (next: PosModeId) => {
+    setMode(next);
+    setShowUserMenu(false);
+    if (location.pathname !== '/register') navigate('/register');
   };
 
   const handleCloseShift = () => {
@@ -132,7 +149,7 @@ const Header = () => {
                     label: 'POS',
                   })
                 );
-              } catch (e) {
+              } catch {
                 /* ignore */
               }
             }}
@@ -147,7 +164,7 @@ const Header = () => {
         </div>
 
         {/* Search Bar */}
-        {location.pathname !== '/dashboard' ? (
+        {location.pathname !== '/dashboard' && !modeHasSearch ? (
           <div className="px-3 py-1 h-7 flex-1 flex items-center max-w-2xl mx-8 bg-gray-50 hover:bg-gray-100 border border-input rounded-md text-sm">
             <Input
               ref={searchInputRef}
@@ -190,6 +207,20 @@ const Header = () => {
                   <p className="text-sm font-medium text-gray-900">{tUser(user?.full_name) || t('header.user_fallback')}</p>
                   <p className="text-sm text-gray-500">{user?.name || ''}</p>
                 </div>
+                {canChange && (
+                  <label className="flex items-center justify-between gap-3 px-4 py-2 border-b border-border text-sm text-gray-700">
+                    <span>{t('pos_mode.title')}</span>
+                    <select
+                      value={mode}
+                      onChange={(e) => handleModeChange(e.target.value as PosModeId)}
+                      className="h-8 rounded-md border border-input bg-white px-2 text-sm"
+                    >
+                      {POS_MODES.map((m) => (
+                        <option key={m.id} value={m.id}>{t(m.labelKey)}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
                 <div className="py-2">
                   <Button
                     variant="ghost"
@@ -220,7 +251,7 @@ const Header = () => {
                           path: window.location.pathname + window.location.search,
                           label: 'POS',
                         }));
-                      } catch (e) {
+                      } catch {
                         /* ignore */
                       }
                       // Cashier-only users cannot open the URY workspace; send them to their dashboard.

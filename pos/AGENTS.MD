@@ -156,6 +156,10 @@ UI renders
 ```
 
 **Key flows:**
+`/register` picks its layout from the POS mode. `Standard` uses the flow below. Tiles, Classic, Keyboard and
+Floor live in `src/register/modes/` and share `src/register/engine/`: see `docs/pos-modes.md` before changing
+either. A mode must not import `lib/*-api` or call the server itself (`modes/no-direct-api.test.ts`).
+
 1. **Boot:** `main.tsx` → `initI18n()` → `App.tsx` → `AuthGuard` checks session → `POSOpeningProvider` checks POS opening entry → store hydrates menu + profile.
 2. **Add to cart:** click `MenuCard` → `usePOSStore().addToOrder()` → re-render `OrderPanel`.
 3. **Submit order:** `OrderPanel.handleSubmit` → validate → `syncOrder()` → Frappe API → `resetOrderState()`.
@@ -295,7 +299,7 @@ src/i18n/
 
 ### What NOT to break
 - **`@ury/core` exports (`call`, `db`, `auth`, …)** — every API file depends on them; do not rename or re-wrap. Shared-package changes affect `frontend/` too (see `../packages/core/AGENTS.MD`).
-- **`main.tsx` `initPrinting({ signKey: privateKey })`** — must run before any QZ print; the signing key stays in `pos/privateKey`, never in `packages/`.
+- **`main.tsx` `initPrinting({ signKey })`** — must run before any QZ print. The key comes from `VITE_QZ_SIGN_KEY` or the uncommitted `pos/privateKey.js`, never from `packages/`; an empty key prints unsigned.
 - **`pos-store.ts` `resetOrderState()`** — called after every successful order submit/payment; must reset all transient order fields.
 - **`main.tsx` init sequence** — `initI18n()` must resolve before `ReactDOM.render()`.
 - **`AuthGuard`** — do not bypass or remove; it protects the entire app.

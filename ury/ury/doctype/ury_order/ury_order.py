@@ -10,7 +10,14 @@ from contextlib import contextmanager
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, flt, get_datetime
+from frappe.utils import cint, flt, get_datetime, nowdate
+from erpnext.accounts.doctype.loyalty_point_entry.loyalty_point_entry import (
+	get_loyalty_point_entries,
+	get_redemption_details,
+)
+from erpnext.accounts.doctype.loyalty_program.loyalty_program import (
+	get_loyalty_program_details_with_points,
+)
 from erpnext.controllers.queries import item_query
 from ury.ury_pos.api import getBranch, getBranchRoom, getRoom, posOpening
 from ury.ury.utils.branch_settings import (
@@ -20,6 +27,7 @@ from ury.ury.utils.branch_settings import (
 	get_branch_settings,
 )
 from ury.ury_pos.default_customer import get_default_customer_config, resolve_default_customer
+from ury.ury.api.course_hours import get_closed_courses, get_closed_items
 from ury.ury.api.ury_kot_generate import kot_execute
 from ury.ury.api.ury_kot_generate import process_items_for_cancel_kot
 from ury.ury.api.ury_order_reservation_service import (
@@ -666,6 +674,8 @@ def split_bill(source_invoice, items_to_move, customer=None):
 
     split_group = source.get("custom_split_group") or frappe.generate_hash(length=10)
     source.custom_split_group = split_group
+    if source.get("invoice_printed"):
+        source.custom_bill_changed_after_print = 1
 
     new_invoice.custom_split_from = source.name
     new_invoice.custom_split_group = split_group
@@ -726,7 +736,10 @@ def split_bill(source_invoice, items_to_move, customer=None):
         if payment_mode and new_invoice.invoice_created == 0:
             new_invoice.append(
                 "payments",
-                dict(mode_of_payment=payment_mode, amount=new_invoice.rounded_total),
+                dict(
+                    mode_of_payment=payment_mode,
+                    amount=new_invoice.rounded_total or new_invoice.grand_total,
+                ),
             )
             new_invoice.invoice_created = 1
 
@@ -1364,18 +1377,33 @@ def _validate_sync_items_against_menu(
 ):
     """Reject newly added disabled / off-menu lines; keep historic + aggregators.
 
+    Serving hours also cover a quantity increase of a historic item.
+
     Aggregator flows price from Aggregator Settings (not restaurant menu).
     Historic item codes already on the invoice may stay even if later disabled
     or removed from the menu so captains can still update notes/qty of sent lines.
     """
-    historic_codes = {prev["item_code"] for prev in (past_item or []) if prev.get("item_code")}
+    past_qty = {}
+    for prev in past_item or []:
+        code = prev.get("item_code")
+        if code:
+            past_qty[code] = past_qty.get(code, 0) + flt(prev.get("qty"))
+
     new_codes = []
+    requested_qty = {}
     for row in items or []:
         code = row.get("item")
-        if code and code not in historic_codes and code not in new_codes:
+        if not code:
+            continue
+        if code in past_qty:
+            requested_qty[code] = requested_qty.get(code, 0) + flt(row.get("qty"))
+        elif code not in new_codes:
             new_codes.append(code)
 
-    if not new_codes:
+    # Saved items whose total quantity goes up are served now, so hours apply.
+    increased = [code for code, qty in requested_qty.items() if qty > past_qty[code]]
+
+    if not new_codes and not increased:
         return
 
     if order_type == "Aggregators":
@@ -1384,28 +1412,45 @@ def _validate_sync_items_against_menu(
                 frappe.throw(
                     _("Item {0} is disabled and cannot be added to the order.").format(code)
                 )
+        closed = get_closed_items(branch, new_codes + increased)
+        for code in new_codes + increased:
+            if code in closed:
+                frappe.throw(_("Item {0} is not served at this time.").format(code))
         return
 
     menu = _resolve_menu_for_sync(branch, table=table, room=room, order_type=order_type)
     if not menu:
+        if not new_codes:
+            return
         frappe.throw(_("Please set an active menu for this restaurant."))
 
     menu_rows = frappe.get_all(
         "URY Menu Item",
-        filters={"parent": menu, "item": ["in", new_codes], "disabled": 0},
-        fields=["item"],
+        filters={"parent": menu, "item": ["in", new_codes + increased], "disabled": 0},
+        fields=["item", "course"],
     )
     allowed = {row.item for row in menu_rows}
+    # Serving hours apply to added quantity only: unchanged lines stay valid.
+    closed_courses = get_closed_courses(getattr(row, "course", None) for row in menu_rows)
+    served = {row.item for row in menu_rows if getattr(row, "course", None) not in closed_courses}
 
     for code in new_codes:
         if code not in allowed:
             frappe.throw(
                 _("Item {0} is not available on the menu.").format(code)
             )
+        if code not in served:
+            frappe.throw(
+                _("Item {0} is not served at this time.").format(code)
+            )
         if frappe.db.get_value("Item", code, "disabled"):
             frappe.throw(
                 _("Item {0} is disabled and cannot be added to the order.").format(code)
             )
+
+    for code in increased:
+        if code in allowed and code not in served:
+            frappe.throw(_("Item {0} is not served at this time.").format(code))
 
 
 def _validate_dine_in_pax(no_of_pax, order_type):
@@ -2002,6 +2047,7 @@ def _apply_order_type_change(invoice, change, table):
         change["release"] = [t for t in change["release"] if t != table]
         invoice.restaurant_table = table
         invoice.custom_merged_tables = None
+        invoice.custom_delivery_rider = None
         invoice.taxes_and_charges = get_branch_settings(table_branch).get("custom_default_tax_template")
         invoice.selling_price_list = frappe.db.get_value(
             "Price List", dict(restaurant_menu=menu_name, enabled=1)
@@ -2010,6 +2056,8 @@ def _apply_order_type_change(invoice, change, table):
 
     invoice.restaurant_table = None
     invoice.custom_merged_tables = None
+    if change["new"] != "Delivery":
+        invoice.custom_delivery_rider = None
 
     if change["new"] == "Aggregators":
         branch_applies_taxes = frappe.db.get_value("Branch", invoice.branch, "custom_no_taxes") == 0
@@ -2047,6 +2095,16 @@ SYNC_ORDER_LOCK_TIMEOUT = 15
 SYNC_REQUEST_REPLAY_TTL = 300
 # A table-less order with the same content from the same user replays within this window.
 SYNC_DUPLICATE_WINDOW = 10
+
+
+def _bill_content(invoice):
+    """What a printed bill shows that an edit can change."""
+    return (
+        invoice.order_type,
+        sorted((row.item_code, flt(row.qty)) for row in invoice.items),
+        flt(invoice.grand_total),
+        flt(invoice.rounded_total),
+    )
 
 
 def _sync_order_lock_name(table, invoice, order_type):
@@ -2243,6 +2301,9 @@ def _sync_order(
         )
         return {"status": "Failure"}
 
+    # A client that names no bill did not load the one a table lookup may find.
+    found_by_table = bool(table) and not invoice and not last_invoice
+
     order_type_change = _resolve_order_type_change(invoice, order_type, posprofile)
     if order_type_change:
         # Load by name without the table lookup: the price list then comes from
@@ -2252,6 +2313,8 @@ def _sync_order(
         table = _apply_order_type_change(invoice, order_type_change, table)
     else:
         invoice = get_order_invoice(table, invoice,order_type)
+
+    printed_bill = _bill_content(invoice) if invoice.name and invoice.invoice_printed == 1 else None
 
     if invoice.name and not frappe.has_permission("POS Invoice", "write", doc=invoice):
         frappe.throw(_("Not permitted to modify this order"), frappe.PermissionError)
@@ -2371,7 +2434,8 @@ def _sync_order(
             )
             return {"status": "Failure"}
     else:
-        if invoice.name and invoice.invoice_printed == 0 and not billing_user:
+        # Billing users too when found by table: the send would replace that bill's lines.
+        if invoice.name and invoice.invoice_printed == 0 and (found_by_table or not billing_user):
             frappe.msgprint(
                 title="Table occupied ",
                 indicator="red",
@@ -2477,6 +2541,9 @@ def _sync_order(
         
         if not price_list:
             frappe.throw(f"Price list for customer {customer} in branch {invoice.branch} not found in Aggregator Settings.")
+        # The bill must carry the list it is priced from: ERPNext can write the
+        # rates back to it, which would overwrite the restaurant's own prices.
+        invoice.selling_price_list = price_list
     else:
         price_list = invoice.selling_price_list
 
@@ -2561,6 +2628,9 @@ def _sync_order(
             actor=frappe.session.user,
         )
 
+    # The bill is changing, so a redemption saved by an unfinished payment no longer applies.
+    _clear_loyalty_redemption(invoice)
+
     invoice.items = []
     for item_dict in priced_items:
         invoice.append("items", item_dict)
@@ -2569,6 +2639,9 @@ def _sync_order(
         invoice.save()
     except Exception as e:
         frappe.throw(f"Error while updating order: {e}")   
+
+    if printed_bill and _bill_content(invoice) != printed_bill:
+        invoice.db_set("custom_bill_changed_after_print", 1, update_modified=False)
 
     # kot_execute reads this saved invoice instead of loading it again.
     remember_doc(invoice)
@@ -2949,8 +3022,28 @@ def customer_favourite_item(customer_name):
     return result
 
 
+CANCEL_ORDER_ATTEMPTS = 3
+
+
 @frappe.whitelist()
 def cancel_order(invoice_id, reason):
+    """Cancel an order and its KOTs.
+
+    Right after an order is sent, `run_kot_create_production` may still be
+    writing Work Order links on the same KOT. MariaDB then rejects this
+    transaction (error 1020) and it has to start again from a fresh read.
+    Nothing is committed before the end, so running it again is safe.
+    """
+    for attempt in range(1, CANCEL_ORDER_ATTEMPTS + 1):
+        try:
+            return _cancel_order(invoice_id, reason)
+        except frappe.QueryDeadlockError:
+            if attempt == CANCEL_ORDER_ATTEMPTS:
+                raise
+            frappe.db.rollback()
+
+
+def _cancel_order(invoice_id, reason):
     pos_invoice = frappe.get_doc("POS Invoice", invoice_id)
 
     # Authorization gate: the session user must hold cancel rights on this
@@ -3082,7 +3175,8 @@ def _detach_merged_bill(invoice):
 
 def _fill_full_payment(invoice):
     """Record the invoice total as paid, so the submit before cancellation passes payment checks."""
-    total = flt(invoice.rounded_total or invoice.grand_total)
+    bill_total = flt(invoice.rounded_total or invoice.grand_total)
+    total = bill_total
     if invoice.redeem_loyalty_points:
         total -= flt(invoice.loyalty_amount)
 
@@ -3095,6 +3189,10 @@ def _fill_full_payment(invoice):
 
     payment.amount = total
     invoice.set("payments", [payment])
+    # ERPNext derives paid_amount from the rows only on a Sales Invoice, so a POS
+    # Invoice left at 0 would be refused as partly paid.
+    invoice.paid_amount = bill_total
+    invoice.base_paid_amount = bill_total * flt(invoice.get("conversion_rate") or 1)
     invoice.change_amount = 0
     invoice.write_off_amount = 0
 
@@ -3200,25 +3298,12 @@ def _check_discount_allowed(pos_prof):
         frappe.throw(_("Not permitted to apply discounts"), frappe.PermissionError)
 
 
-# Method for URY POS
-@frappe.whitelist()
-def make_invoice(customer, payments, cashier, pos_profile, owner, additionalDiscount=None, table=None, invoice=None, submit_invoice=1, discountType=None):
-    submit_invoice = frappe.utils.cint(submit_invoice) if submit_invoice is not None else 1
-    discount_type = (discountType or "percentage").strip().lower()
-    additionalDiscount = _validate_additional_discount(additionalDiscount, pos_profile, discount_type)
+def _apply_invoice_discount(invoice, discount, discount_type, pos_prof, explicit_type):
+    """Set the bill discount as settlement does. `discount` is already validated.
 
-    order_type =  invoice_name = frappe.get_value("POS Invoice",invoice , "order_type")
-    invoice = get_order_invoice(table, invoice, order_type, "Payments")
-
-    invoice.customer = customer
-    invoice.pos_profile = pos_profile
-    
-    pos_prof = frappe.get_cached_doc("POS Profile", pos_profile)
-    closing_user = _get_closing_user(pos_prof)
-    invoice.company = pos_prof.company
-    invoice.currency = pos_prof.currency
-    
-    if additionalDiscount and discount_type == "amount":
+    `explicit_type` is True when the client sent a discount type (new POS clients).
+    """
+    if discount and discount_type == "amount":
         _check_discount_allowed(pos_prof)
         # Fixed-amount invoice discount: a standard ERPNext discount_amount,
         # applied on the POS Profile's "Apply Discount On".
@@ -3229,38 +3314,214 @@ def make_invoice(customer, payments, cashier, pos_profile, owner, additionalDisc
         discount_base = flt(
             invoice.net_total if invoice.apply_discount_on == "Net Total" else invoice.grand_total
         )
-        if flt(additionalDiscount) > discount_base:
+        if flt(discount) > discount_base:
             frappe.throw(
                 _("Discount amount {0} cannot be more than the bill total {1}.").format(
-                    additionalDiscount, discount_base
+                    discount, discount_base
                 )
             )
-        invoice.discount_amount = flt(additionalDiscount)
-    elif additionalDiscount:
-        discount_val = frappe.utils.flt(additionalDiscount)
+        invoice.discount_amount = flt(discount)
+    elif discount:
+        discount_val = frappe.utils.flt(discount)
         if discount_val < 0 or discount_val > 100:
             frappe.throw(_("Discount percentage must be between 0 and 100"))
         _check_discount_allowed(pos_prof)
         invoice.additional_discount_percentage = discount_val
-        if discountType:
-            # New POS clients: a percentage replaces any earlier amount discount.
+        if explicit_type:
+            # A percentage replaces any earlier amount discount.
             invoice.discount_amount = 0
     else:
         invoice.additional_discount_percentage = 0
-        if discountType:
-            # New POS clients send discountType; no discount clears an earlier amount.
+        if explicit_type:
+            # No discount clears an earlier amount.
             invoice.discount_amount = 0
 
+
+def _enforce_billing_role(pos_profile):
+    """Only the POS Profile's billing roles may settle. An empty list allows everyone."""
+    if not pos_profile or frappe.session.user == "Administrator":
+        return
+
+    rows = frappe.get_all(
+        "Role Permitted",
+        filters={
+            "parenttype": "POS Profile",
+            "parentfield": "role_allowed_for_billing",
+            "parent": pos_profile,
+        },
+        fields=["role"],
+    )
+    if not rows:
+        return
+
+    user_roles = frappe.get_roles()
+    if "System Manager" in user_roles or _has_role(user_roles, rows):
+        return
+
+    frappe.throw(
+        _("You do not have permission to settle bills for POS Profile {0}.").format(pos_profile),
+        frappe.PermissionError,
+    )
+
+
+def _is_merged_bill(invoice):
+    return bool(invoice.custom_merged_pos_invoice) or bool(
+        frappe.db.exists(
+            "POS Invoice",
+            {"custom_merged_pos_invoice": invoice.name, "docstatus": ("!=", 2)},
+        )
+    )
+
+
+def _clear_loyalty_redemption(invoice):
+    """Drop redemption from a draft. `loyalty_program` stays, as it also drives earning."""
+    if not cint(getattr(invoice, "redeem_loyalty_points", 0)):
+        return
+    invoice.redeem_loyalty_points = 0
+    invoice.loyalty_points = 0
+    invoice.loyalty_amount = 0
+    invoice.loyalty_redemption_account = None
+    invoice.loyalty_redemption_cost_center = None
+
+
+def get_redeemable_loyalty_points(customer, program, company):
+    """Points a till bill can really take from this customer.
+
+    ERPNext deducts a POS Invoice's points only from entries that were earned on
+    POS Invoices, but its balance counts every entry. Points from elsewhere
+    would be accepted, never deducted, and could be spent again on each bill.
+    """
+    redeemed = get_redemption_details(customer, program, company)
+    left = sum(
+        max(flt(entry.loyalty_points) + flt(redeemed.get(entry.name)), 0)
+        for entry in get_loyalty_point_entries(customer, program, company, nowdate())
+        if entry.invoice_type == "POS Invoice"
+    )
+    return cint(left)
+
+
+def validate_loyalty_points_left(doc, method=None):
+    """Two open bills can hold the same points: check again when one is submitted."""
+    if not cint(doc.redeem_loyalty_points) or cint(doc.is_return) or doc.flags.ury_cancel_order:
+        return
+    if cint(doc.loyalty_points) > get_redeemable_loyalty_points(doc.customer, doc.loyalty_program, doc.company):
+        frappe.throw(_("You don't have enough Loyalty Points to redeem"))
+
+
+def _apply_loyalty_redemption(invoice, points, pos_profile):
+    """Set ERPNext's redemption fields on a bill whose totals are already calculated."""
+    program = frappe.db.get_value("Customer", invoice.customer, "loyalty_program")
+    if not program:
+        frappe.throw(_("Customer isn't enrolled in any Loyalty Program"))
+
+    details = get_loyalty_program_details_with_points(
+        invoice.customer, program, company=invoice.company
+    )
+    if details.company and details.company != invoice.company:
+        frappe.throw(_("The Loyalty Program isn't valid for the selected company"))
+    if points > min(
+        cint(details.loyalty_points),
+        get_redeemable_loyalty_points(invoice.customer, program, invoice.company),
+    ):
+        frappe.throw(_("You don't have enough Loyalty Points to redeem"))
+    if flt(details.conversion_factor) <= 0 or not details.expense_account:
+        frappe.throw(_("Loyalty Program {0} is not set up for redemption.").format(program))
+
+    amount = flt(points * flt(details.conversion_factor), invoice.precision("loyalty_amount"))
+    if amount > (flt(invoice.rounded_total) or flt(invoice.grand_total)):
+        frappe.throw(_("You can't redeem Loyalty Points having more value than the Total Amount."))
+
+    invoice.redeem_loyalty_points = 1
+    invoice.loyalty_program = program
+    invoice.loyalty_points = points
+    invoice.loyalty_amount = amount
+    invoice.loyalty_redemption_account = details.expense_account
+    invoice.loyalty_redemption_cost_center = details.cost_center or pos_profile.cost_center
+
+
+def include_loyalty_in_paid_amount(doc, method=None):
+    """POS Invoice before_save: count redeemed points as paid.
+
+    ERPNext recalculates `paid_amount` from the payment rows on every save, so a
+    saved draft with redemption would be refused as partly paid on submit.
+    """
+    if not cint(doc.redeem_loyalty_points) or not flt(doc.loyalty_amount) or cint(doc.is_return):
+        return
+    paid = sum(flt(row.amount) for row in doc.payments) + flt(doc.loyalty_amount)
+    doc.paid_amount = flt(paid, doc.precision("paid_amount"))
+    doc.base_paid_amount = flt(paid * flt(doc.conversion_rate or 1), doc.precision("base_paid_amount"))
+
+
+# Method for URY POS
+def _refuse_non_cash_over_payment(payments, payable, pos_profile):
+    """Change is given from cash, so card and other modes cannot exceed the bill.
+
+    Same rule as the POS screens. Skipped when the profile has no mode named Cash.
+    Under one unit passes: older clients round a discounted total differently.
+    """
+    if not any(row.mode_of_payment == "Cash" for row in pos_profile.get("payments") or []):
+        return
+    non_cash = sum(flt(row["amount"]) for row in payments if row["mode_of_payment"] != "Cash")
+    if flt(non_cash - flt(payable), 2) >= 1:
+        frappe.throw(_("Only cash can be more than the amount due."), frappe.ValidationError)
+
+
+@frappe.whitelist()
+def make_invoice(customer, payments, cashier, pos_profile, owner, additionalDiscount=None, table=None, invoice=None, submit_invoice=1, discountType=None, loyalty_points=0):
+    submit_invoice = frappe.utils.cint(submit_invoice) if submit_invoice is not None else 1
+    discount_type = (discountType or "percentage").strip().lower()
+    _enforce_billing_role(pos_profile)
+    additionalDiscount = _validate_additional_discount(additionalDiscount, pos_profile, discount_type)
+    loyalty_points = cint(loyalty_points)
+    if loyalty_points < 0:
+        frappe.throw(_("Loyalty points cannot be negative."), frappe.ValidationError)
+
+    order_type =  invoice_name = frappe.get_value("POS Invoice",invoice , "order_type")
+    invoice = get_order_invoice(table, invoice, order_type, "Payments")
+
+    # The client names the profile, so the bill's own profile must allow the user too.
+    if invoice.pos_profile and invoice.pos_profile != pos_profile:
+        _enforce_billing_role(invoice.pos_profile)
+
+    # No rule yet for allocating a discount across the two bills.
+    if additionalDiscount and _is_merged_bill(invoice):
+        frappe.throw(
+            _("A discount cannot be applied to a merged bill. Remove the discount to settle it."),
+            frappe.ValidationError,
+        )
+    if loyalty_points and _is_merged_bill(invoice):
+        frappe.throw(
+            _("Loyalty points cannot be redeemed on a merged bill."), frappe.ValidationError
+        )
+
+    invoice.customer = customer
+    invoice.pos_profile = pos_profile
+    
+    pos_prof = frappe.get_cached_doc("POS Profile", pos_profile)
+    closing_user = _get_closing_user(pos_prof)
+    invoice.company = pos_prof.company
+    invoice.currency = pos_prof.currency
+    
+    # With none sent, a merged bill keeps the discount it was printed with.
+    if additionalDiscount or not _is_merged_bill(invoice):
+        _apply_invoice_discount(invoice, additionalDiscount, discount_type, pos_prof, bool(discountType))
+
+    _clear_loyalty_redemption(invoice)
     invoice.calculate_taxes_and_totals()
+    if loyalty_points:
+        _apply_loyalty_redemption(invoice, loyalty_points, pos_prof)
+        invoice.calculate_taxes_and_totals()
 
     invoice.set("payments", [])
 
     if invoice.custom_merged_pos_invoice:
         target = frappe.get_doc("POS Invoice", invoice.custom_merged_pos_invoice)
+        _clear_loyalty_redemption(target)
         target.calculate_taxes_and_totals()
         
-        doc_req = invoice.rounded_total
-        target_req = target.rounded_total
+        doc_req = invoice.rounded_total or invoice.grand_total
+        target_req = target.rounded_total or target.grand_total
+        _refuse_non_cash_over_payment(payments, flt(doc_req) + flt(target_req), pos_prof)
         
         target.set("payments", [])
         
@@ -3291,12 +3552,19 @@ def make_invoice(customer, payments, cashier, pos_profile, owner, additionalDisc
             
         invoice.flags.ignore_payment_sync = True
     else:
+        payable = flt(invoice.rounded_total or invoice.grand_total)
+        if loyalty_points:
+            payable -= flt(invoice.loyalty_amount)
+        _refuse_non_cash_over_payment(payments, payable, pos_prof)
         for d in payments:
             invoice.append(
                 "payments", dict(mode_of_payment=d["mode_of_payment"], amount=d["amount"])
             )
 
     invoice.set_paid_amount()
+    # Before validate runs, so change is worked out on the full amount paid.
+    if loyalty_points:
+        include_loyalty_in_paid_amount(invoice)
     _set_closing_owner(invoice, closing_user)
     invoice.save()
 
@@ -3339,6 +3607,8 @@ def submit_order_invoice(invoice):
     doc = frappe.get_doc("POS Invoice", invoice)
     if doc.docstatus == 1:
         return {"name": doc.name, "status": "Submitted"}
+
+    _enforce_billing_role(doc.pos_profile)
 
     if doc.custom_merged_pos_invoice:
         # make_invoice already split payments across both merged bills when the draft was saved; skip re-sync on submit.

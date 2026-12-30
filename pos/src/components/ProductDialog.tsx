@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { ProductConfigurator } from '@ury/ui';
 import { formatCurrency, db } from '@ury/core';
+import { showToast } from '@ury/ui';
 import { OrderItem, usePOSStore } from '../store/pos-store';
 import { t } from '../i18n';
 
@@ -25,7 +26,6 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
     addToOrder,
     removeFromOrder,
     setSelectedItem,
-    getItemQuantityFromCart,
     activeOrders,
     menuItems,
     posProfile,
@@ -48,7 +48,8 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
     initialAddons
   );
   const [quantity, setQuantity] = useState<string>(
-    editMode ? initialQuantity?.toString() || '0' : '0'
+    // Submitting adds to the cart, so a new entry starts at one, not at the cart's quantity.
+    editMode ? initialQuantity?.toString() || '0' : '1'
   );
   const [comments, setComments] = useState<string>(
     itemToReplace?.comment || existingCartItem?.comment || ''
@@ -73,15 +74,8 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
   }, [selectedItem]);
 
   useEffect(() => {
-    if (!editMode && selectedItem) {
-      if (existingCartItem) {
-        setQuantity(existingCartItem.quantity.toString());
-        setComments(existingCartItem.comment || '');
-      } else {
-        setQuantity(getItemQuantityFromCart(selectedItem).toString());
-      }
-    }
-  }, [selectedItem, editMode, getItemQuantityFromCart, existingCartItem]);
+    if (!editMode && existingCartItem) setComments(existingCartItem.comment || '');
+  }, [selectedItem, editMode, existingCartItem]);
 
   const addonDetails = useMemo(() => {
     const rows = Array.isArray(itemDoc?.custom_pos_add_on_items)
@@ -111,9 +105,13 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
 
   if (!selectedItem) return null;
 
+  // An add-on that is not on the active menu cannot be ordered.
+  const isOnMenu = (id: string) => menuItems.some((menuItem) => menuItem.item === id);
+  const orderableAddons = selectedAddons.filter((addon) => isOnMenu(addon.id));
+
   const basePrice = Number(selectedItem.price) || 0;
   const numericQuantity = quantity === '' ? 0 : parseFloat(quantity);
-  const addonsTotal = selectedAddons.reduce((sum, addon) => sum + addon.price, 0);
+  const addonsTotal = orderableAddons.reduce((sum, addon) => sum + addon.price, 0);
   const total = (basePrice + addonsTotal) * numericQuantity;
 
   const handleQuantityChange = (value: string) => {
@@ -128,6 +126,21 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
 
   const handleAddToOrder = () => {
     if (isNaN(numericQuantity) || numericQuantity <= 0) return;
+    // Checked before the old line goes: a refused add would lose it. Includes the line it merges into.
+    const merged = activeOrders
+      .filter(
+        (line) =>
+          line.uniqueId !== itemToReplace?.uniqueId &&
+          line.id === selectedItem.id &&
+          !line.selectedVariant &&
+          !line.selectedAddons?.length &&
+          (line.comment || '') === comments
+      )
+      .reduce((sum, line) => sum + line.quantity, 0);
+    if (numericQuantity + merged > 99) {
+      showToast.error(t('errors.max_quantity_reached'));
+      return;
+    }
     if (editMode && itemToReplace?.uniqueId) removeFromOrder(itemToReplace.uniqueId);
 
     addToOrder({
@@ -137,25 +150,9 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
       comment: comments || undefined,
     });
 
-    selectedAddons.forEach((addon) => {
-      const menuAddon = menuItems.find((item) => item.item === addon.id);
-      if (menuAddon) {
-        addToOrder({ ...menuAddon, quantity: numericQuantity, price: addon.price });
-      } else {
-        addToOrder({
-          id: addon.id,
-          name: addon.name,
-          price: addon.price,
-          quantity: numericQuantity,
-          image: null,
-          item: addon.id,
-          item_name: addon.name,
-          course: '',
-          description: '',
-          special_dish: 0,
-          tax_rate: 0,
-        } as OrderItem);
-      }
+    orderableAddons.forEach((addon) => {
+      const menuAddon = menuItems.find((item) => item.item === addon.id)!;
+      addToOrder({ ...menuAddon, quantity: numericQuantity, price: addon.price });
     });
 
     handleClose();
@@ -200,15 +197,15 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
         const menuVariant = menuItems.find((m) => m.item === id);
         if (menuVariant) setSelectedItem(menuVariant);
       }}
-      addons={addonDetails.map((a) => ({
-        id: a.id,
-        name: a.name,
-        priceLabel: formatCurrency(a.price),
-      }))}
-      selectedAddonIds={selectedAddons.map((a) => a.id)}
+      addons={addonDetails.map((a) =>
+        isOnMenu(a.id)
+          ? { id: a.id, name: a.name, priceLabel: formatCurrency(a.price) }
+          : { id: a.id, name: `${a.name} (${t('product_dialog.addon_unavailable')})`, priceLabel: '—' }
+      )}
+      selectedAddonIds={orderableAddons.map((a) => a.id)}
       onToggleAddon={(id) => {
         const addon = addonDetails.find((a) => a.id === id);
-        if (!addon) return;
+        if (!addon || !isOnMenu(id)) return;
         setSelectedAddons((current) =>
           current.some((item) => item.id === id)
             ? current.filter((item) => item.id !== id)
@@ -230,7 +227,7 @@ const ProductDialog: React.FC<ProductDialogProps> = ({
         noAddons: t('product_dialog.no_addons'),
         total: t('product_dialog.total'),
         submit:
-          editMode || existingCartItem
+          editMode
             ? t('product_dialog.update_order')
             : t('product_dialog.add_to_order'),
       }}

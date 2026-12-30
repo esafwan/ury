@@ -263,8 +263,12 @@ doc_events = {
     "POS Invoice": {
         "before_insert": "ury.ury.hooks.ury_pos_invoice.before_insert",
         "validate": "ury.ury.hooks.ury_pos_invoice.validate",
+        "before_save": "ury.ury.doctype.ury_order.ury_order.include_loyalty_in_paid_amount",
         "after_insert":"ury.ury.api.ury_kot_order_number.set_order_number",
-        "before_submit": "ury.ury.hooks.ury_pos_invoice.before_submit",
+        "before_submit": [
+            "ury.ury.hooks.ury_pos_invoice.before_submit",
+            "ury.ury.doctype.ury_order.ury_order.validate_loyalty_points_left",
+        ],
         "on_submit": [
             "ury.ury.hooks.ury_pos_invoice.on_submit",
             "ury.ury.api.ury_feature_flags.maybe_wire_fulfilment_on_submit",
@@ -540,6 +544,8 @@ fixtures = [
                     "POS Invoice-order_type",
                     "POS Invoice-waiter",
                     "POS Invoice-custom_waiter_employee",
+                    "POS Invoice-custom_delivery_rider",
+                    "POS Invoice-custom_bill_changed_after_print",
                     "POS Invoice-custom_closing_employee",
                     "POS Invoice-column_break_rwbwf",
                     "POS Invoice-no_of_pax",
@@ -773,6 +779,10 @@ fixtures = [
                     "POS Profile-custom_ury_pos_configurations",
                     "POS Profile-custom_disable_print_status_tracking",
                     "POS Profile-custom_disable_cart_kot_status",
+                    "POS Profile-custom_pos_mode",
+                    "POS Profile-custom_allow_pos_mode_change",
+                    "POS Profile-custom_pos_tile_layout",
+                    "POS Profile-custom_enable_cash_drawer",
                     "POS Profile-custom_enable_multiple_prints",
                     "POS Profile-custom_print_count",
                     "Network Printer Settings-custom_printer_queue_name"
